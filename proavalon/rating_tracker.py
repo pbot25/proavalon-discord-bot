@@ -12,6 +12,7 @@ from database.matches import (
     get_match_for_recording,
     get_previous_player_brackets,
     mark_match_posted,
+    reconcile_pending_rating_changes,
     save_match,
     set_recording_status_by_season_match,
 )
@@ -431,6 +432,9 @@ class ProAvalonRatingTracker:
                             count = await upsert_online_ratings(event_data)
                             if count:
                                 print(f"Updated last-known ratings for {count} online players.")
+                                await self._reconcile_offline_postgame_ratings(
+                                    event_data
+                                )
                         elif event == "update-current-games-list" and isinstance(event_data, list):
                             self._observe_game_timing(event_data)
                             self._games = {int(g["roomId"]): g for g in event_data if isinstance(g, dict) and g.get("roomId") is not None}
@@ -454,6 +458,91 @@ class ProAvalonRatingTracker:
                     self.connected = False
                     self._current_room = None
         raise ConnectionError("ProAvalon closed the live socket.")
+
+    async def _reconcile_offline_postgame_ratings(
+        self,
+        online_players: list[dict],
+    ) -> None:
+        """Repair archived N/A changes when an offline player reappears."""
+        observed: dict[str, tuple[int, str | None]] = {}
+        for player in online_players:
+            if not isinstance(player, dict):
+                continue
+            username = player.get("displayUsername")
+            if not isinstance(username, str) or not username.strip():
+                continue
+            snapshot = get_cached_rating(username)
+            if snapshot is None:
+                continue
+            observed[username.casefold()] = (
+                snapshot.rating,
+                snapshot.rating_bracket,
+            )
+
+        reconciled = await reconcile_pending_rating_changes(observed)
+        for match in reconciled:
+            updates = {
+                str(item["username"]).casefold(): item
+                for item in match["updates"]
+            }
+            channel_id = match.get("channel_id")
+            message_id = match.get("message_id")
+            if self.bot is not None and channel_id and message_id:
+                try:
+                    channel = self.bot.get_channel(int(channel_id))
+                    if channel is None:
+                        channel = await self.bot.fetch_channel(int(channel_id))
+                    message = await channel.fetch_message(int(message_id))
+                    if message.embeds:
+                        embed = message.embeds[0].copy()
+                        for index, field in enumerate(embed.fields):
+                            if field.name not in {
+                                "Resistance", "Spies", "Other Players"
+                            }:
+                                continue
+                            revised_lines: list[str] = []
+                            changed = False
+                            for line in str(field.value).splitlines():
+                                revised = line
+                                for key, update in updates.items():
+                                    if line.casefold().startswith(f"`{key}` —"):
+                                        parts = line.split(" — ", 2)
+                                        if len(parts) == 3:
+                                            revised = (
+                                                f"{parts[0]} — {parts[1]} — "
+                                                f"{update['before']:,} → "
+                                                f"{update['after']:,} "
+                                                f"({update['change']:+d})"
+                                            )
+                                            changed = True
+                                        break
+                                revised_lines.append(revised)
+                            if changed:
+                                embed.set_field_at(
+                                    index,
+                                    name=field.name,
+                                    value="\n".join(revised_lines)[:1024],
+                                    inline=field.inline,
+                                )
+                        await message.edit(embed=embed)
+                    await append_recording_audit(
+                        int(match["guild_id"]),
+                        int(match["room_id"]),
+                        "offline_ratings_reconciled",
+                        detail=", ".join(
+                            f"{item['username']} {item['change']:+d}"
+                            for item in match["updates"]
+                        ),
+                    )
+                except Exception as error:
+                    print(
+                        "Offline ratings were saved, but the match-history "
+                        f"message could not be updated: {error}"
+                    )
+            print(
+                f"Reconciled {len(match['updates'])} offline postgame "
+                f"rating(s) for room {match['room_id']}."
+            )
 
     def get_recorder_lobby_snapshot(self) -> list[dict]:
         """Return the public lobby state needed by an external recorder."""
@@ -659,7 +748,11 @@ class ProAvalonRatingTracker:
             # ProAvalon's profile API can trail the game result by several
             # seconds. Retry unresolved players instead of converting an old
             # pregame value into +0 or giving up as N/A after one lookup.
-            refresh_delays = (0, 5, 10, 20, 40, 60)
+            # Keep the initial match-history post reasonably fast. If the
+            # website still has not published an offline player's new rating,
+            # the persistent reconciliation path below repairs the archived
+            # row and Discord message when that player next appears online.
+            refresh_delays = (0, 5, 10, 15)
             for attempt, retry_delay in enumerate(refresh_delays, start=1):
                 stale = [
                     name for name in real_players
@@ -1113,11 +1206,12 @@ class ProAvalonRatingTracker:
             b = item.get("before")
             a = item.get("after")
             d = item.get("change")
-            rating_text = (
-                "N/A"
-                if b is None or a is None
-                else f"{b:,} → {a:,} ({d:+d})"
-            )
+            if b is None:
+                rating_text = "Rating unavailable"
+            elif a is None:
+                rating_text = f"{b:,} → Pending"
+            else:
+                rating_text = f"{b:,} → {a:,} ({d:+d})"
             line = (
                 f"`{item['username']}` — **{role}** — {rating_text}"
             )

@@ -212,6 +212,118 @@ async def mark_match_posted(season_id:int, fingerprint:str, channel_id:int|None=
         await db.execute("UPDATE season_matches SET posted_at=?,posted_channel_id=?,posted_message_id=? WHERE community_season_id=? AND match_fingerprint=?",(utc_now(),str(channel_id) if channel_id is not None else None,str(message_id) if message_id is not None else None,season_id,fingerprint)); await db.commit()
     finally: await db.close()
 
+
+async def reconcile_pending_rating_changes(
+    observed_ratings: dict[str, tuple[int, str | None]],
+) -> list[dict]:
+    """Fill unresolved postgame ratings when players next appear online.
+
+    A player who leaves during the assassination result can disappear before
+    ProAvalon's live list publishes their new rating. The next time that
+    player appears online is the first authoritative rating observation. Only
+    the newest unresolved match for each username is repaired, preventing a
+    later rating from being incorrectly applied to multiple old matches.
+    """
+    normalized = {
+        str(username).strip().casefold(): (int(value[0]), value[1])
+        for username, value in observed_ratings.items()
+        if str(username).strip() and value and value[0] is not None
+    }
+    if not normalized:
+        return []
+
+    db = await connect()
+    try:
+        cursor = await db.execute(
+            """
+            SELECT
+                sm.id,
+                sm.room_id,
+                sm.rating_changes_json,
+                sm.posted_channel_id,
+                sm.posted_message_id,
+                cs.guild_id
+            FROM season_matches AS sm
+            JOIN community_seasons AS cs
+              ON cs.id = sm.community_season_id
+            WHERE sm.rating_changes_json IS NOT NULL
+              AND sm.posted_message_id IS NOT NULL
+            ORDER BY sm.finished_at DESC, sm.id DESC
+            LIMIT 1000
+            """
+        )
+        rows = await cursor.fetchall()
+        consumed: set[str] = set()
+        reconciled: list[dict] = []
+
+        for row in rows:
+            try:
+                changes = json.loads(str(row["rating_changes_json"]))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(changes, list):
+                continue
+
+            match_updates: list[dict] = []
+            for item in changes:
+                if not isinstance(item, dict):
+                    continue
+                username = item.get("username")
+                if not isinstance(username, str):
+                    continue
+                key = username.strip().casefold()
+                if key in consumed or key not in normalized:
+                    continue
+                # The newest archived appearance is authoritative. If it is
+                # already complete, an older N/A must not be assigned the
+                # player's current rating after intervening games.
+                consumed.add(key)
+                if item.get("after") is not None:
+                    continue
+                before = item.get("before")
+                if before is None:
+                    continue
+                after, bracket = normalized[key]
+                try:
+                    before_rating = int(before)
+                except (TypeError, ValueError):
+                    continue
+                item["after"] = after
+                item["change"] = after - before_rating
+                if bracket:
+                    item["new_bracket"] = str(bracket)
+                match_updates.append(
+                    {
+                        "username": username,
+                        "before": before_rating,
+                        "after": after,
+                        "change": after - before_rating,
+                    }
+                )
+
+            if not match_updates:
+                continue
+            await db.execute(
+                "UPDATE season_matches SET rating_changes_json = ? WHERE id = ?",
+                (json.dumps(changes), int(row["id"])),
+            )
+            reconciled.append(
+                {
+                    "match_database_id": int(row["id"]),
+                    "guild_id": int(row["guild_id"]),
+                    "room_id": int(row["room_id"]),
+                    "channel_id": row["posted_channel_id"],
+                    "message_id": row["posted_message_id"],
+                    "updates": match_updates,
+                }
+            )
+
+        if reconciled:
+            await db.commit()
+        return reconciled
+    finally:
+        await db.close()
+
 async def get_match_for_recording(guild_id:int,room_id:int):
     db=await connect()
     try:
