@@ -994,28 +994,55 @@ async def record_selected_room(
     webm_path = output_dir / f"{base}.webm"
     mp4_path = output_dir / f"{base}.mp4"
 
-    browser = await playwright.chromium.launch(
-        headless=not args.headed,
-        args=["--disable-dev-shm-usage", "--no-sandbox"],
-    )
-    context = await browser.new_context(
-        viewport=DEFAULT_VIEWPORT,
-        record_video_dir=str(scratch),
-        record_video_size=DEFAULT_VIEWPORT,
-    )
-    await context.add_cookies(cookies)
-    capture_started_at = time.monotonic()
-    capture_started_epoch = time.time()
-    page = await context.new_page()
-    video = page.video
-    browser_monitor = BrowserGameMonitor()
-    browser_monitor.attach(page)
-    lifecycle = RecordingLifecycle(
-        postgame_seconds=args.postgame_seconds,
-        abandonment_grace_seconds=args.abandonment_grace_seconds,
-        abandonment_player_threshold=args.abandonment_player_threshold,
-    )
-    lifecycle.start()
+    browser = None
+    context = None
+    speaker_overlay = None
+    try:
+        browser = await playwright.chromium.launch(
+            headless=not args.headed,
+            args=["--disable-dev-shm-usage", "--no-sandbox"],
+        )
+        context = await browser.new_context(
+            viewport=DEFAULT_VIEWPORT,
+            record_video_dir=str(scratch),
+            record_video_size=DEFAULT_VIEWPORT,
+        )
+        await context.add_cookies(cookies)
+        capture_started_at = time.monotonic()
+        capture_started_epoch = time.time()
+        page = await context.new_page()
+        video = page.video
+        browser_monitor = BrowserGameMonitor()
+        browser_monitor.attach(page)
+        lifecycle = RecordingLifecycle(
+            postgame_seconds=args.postgame_seconds,
+            abandonment_grace_seconds=args.abandonment_grace_seconds,
+            abandonment_player_threshold=args.abandonment_player_threshold,
+        )
+        lifecycle.start()
+        speaker_overlay = CraigSpeakerOverlay()
+        await speaker_overlay.start()
+    except BaseException:
+        # Browser/context creation used to happen before the lifecycle's
+        # cleanup block. If new_page crashed, its Chromium process survived
+        # every retry until Railway could no longer create threads, causing
+        # all later games to lose browser video. Always reap partial sessions.
+        if speaker_overlay is not None:
+            try:
+                await speaker_overlay.close()
+            except Exception:
+                pass
+        if context is not None:
+            try:
+                await context.close()
+            except PlaywrightError:
+                pass
+        if browser is not None and browser.is_connected():
+            try:
+                await browser.close()
+            except PlaywrightError:
+                pass
+        raise
     successful = False
     ready_at = None
     game_started_at = None
@@ -1023,8 +1050,6 @@ async def record_selected_room(
     replacement = None
     next_bridge_check = 0.0
     next_speaker_check = 0.0
-    speaker_overlay = CraigSpeakerOverlay()
-    await speaker_overlay.start()
     try:
         if bridge is not None:
             await bridge.audit(room_id, "browser_session_opening")

@@ -524,7 +524,90 @@ class ProAvalonRatingTracker:
                                     value="\n".join(revised_lines)[:1024],
                                     inline=field.inline,
                                 )
-                        await message.edit(embed=embed)
+
+                        # Editing an embed that references an existing
+                        # attachment can make Discord render the original
+                        # voting chart once as a loose attachment and again
+                        # inside the embed. Replace that attachment exactly as
+                        # the YouTube-link reconciliation path does.
+                        archived_match = await get_match_for_recording(
+                            int(match["guild_id"]),
+                            int(match["room_id"]),
+                        )
+
+                        def archived_json(column: str, fallback):
+                            if archived_match is None:
+                                return fallback
+                            raw = archived_match[column]
+                            if raw is None:
+                                return fallback
+                            try:
+                                return json.loads(str(raw))
+                            except (
+                                TypeError,
+                                ValueError,
+                                json.JSONDecodeError,
+                            ):
+                                return fallback
+
+                        chart = build_vote_history_png({
+                            "voteHistory": archived_json(
+                                "vote_history_json", None
+                            ),
+                            "playerUsernamesOrdered": archived_json(
+                                "players_json", []
+                            ),
+                            "missionHistory": archived_json(
+                                "mission_history_json", []
+                            ),
+                            "numFailsHistory": archived_json(
+                                "fails_history_json", []
+                            ),
+                            "see": {
+                                "roles": archived_json("roles_json", [])
+                            },
+                        })
+                        retained_attachments = [
+                            attachment
+                            for attachment in message.attachments
+                            if not attachment.filename.startswith(
+                                "voting-history"
+                            )
+                        ]
+                        if chart:
+                            chart_filename = (
+                                f"voting-history-room-{match['room_id']}"
+                                "-ratings.png"
+                            )
+                            chart_file = discord.File(
+                                BytesIO(chart), filename=chart_filename
+                            )
+                            embed.set_image(
+                                url=f"attachment://{chart_filename}"
+                            )
+                            edited = await message.edit(
+                                embed=embed,
+                                attachments=[
+                                    *retained_attachments,
+                                    chart_file,
+                                ],
+                            )
+                            edited_image_url = (
+                                getattr(edited.embeds[0].image, "url", None)
+                                if edited.embeds
+                                else None
+                            )
+                            if not edited_image_url:
+                                raise RuntimeError(
+                                    "Discord accepted the MMR edit but did "
+                                    "not retain the regenerated voting chart."
+                                )
+                        else:
+                            embed.set_image(url=None)
+                            await message.edit(
+                                embed=embed,
+                                attachments=retained_attachments,
+                            )
                     await append_recording_audit(
                         int(match["guild_id"]),
                         int(match["room_id"]),

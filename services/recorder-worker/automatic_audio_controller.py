@@ -822,7 +822,9 @@ class Controller:
             except Exception as error:
                 attempts = self.handoff_attempts.get(metadata_path, 0) + 1
                 self.handoff_attempts[metadata_path] = attempts
-                error_text = str(error)
+                error_text = str(error).strip()
+                if not error_text:
+                    error_text = f"{type(error).__name__}: {error!r}"
                 quota_exhausted = (
                     "HTTP 429" in error_text
                     and "Video Uploads" in error_text
@@ -939,11 +941,11 @@ class Controller:
                 self.handoff_retry_at[metadata_path] = time.monotonic() + retry_seconds
                 room_label = str(room_id) if room_id is not None else metadata_path.name
                 print(
-                    f"Room {room_label} recording handoff failed: {error}. "
+                    f"Room {room_label} recording handoff failed: {error_text}. "
                     + retry_message
                 )
                 if room_id is not None:
-                    await self.audit(room_id, "handoff_failed", str(error))
+                    await self.audit(room_id, "handoff_failed", error_text)
             finally:
                 self.processing_handoffs.discard(metadata_path)
 
