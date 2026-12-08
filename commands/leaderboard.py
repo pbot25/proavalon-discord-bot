@@ -2105,6 +2105,8 @@ class DailyLeaderboardCommands(
         *,
         season_id: int,
         players,
+        profiles: list[PlayerProfile],
+        tracked_player_count: int,
         minimum_games: int,
     ) -> list[LeaderboardEntry]:
         registered = {
@@ -2134,8 +2136,33 @@ class DailyLeaderboardCommands(
                 ):
                     records[key][1] += 1
 
+        # Stored website snapshots include games that occurred while Pbot's
+        # match tracker was offline. Archived matches, meanwhile, include the
+        # newest game immediately. Prefer whichever stored source has the
+        # larger count so the live board never regresses or waits on scraping.
+        snapshot_entries = {
+            entry.username.casefold(): entry
+            for entry in (
+                build_leaderboard_entry(
+                    profile=profile,
+                    game_size_key=f"{tracked_player_count}p",
+                    metric="rating",
+                )
+                for profile in profiles
+            )
+        }
+
         entries: list[LeaderboardEntry] = []
-        for key, (games, wins) in records.items():
+        for key, (archived_games, archived_wins) in records.items():
+            stored = snapshot_entries.get(key)
+            if stored is not None and stored.games >= archived_games:
+                games = stored.games
+                wins = stored.wins
+                losses = stored.losses
+            else:
+                games = archived_games
+                wins = archived_wins
+                losses = archived_games - archived_wins
             if games < minimum_games:
                 continue
             rating = get_cached_rating(registered[key])
@@ -2144,7 +2171,7 @@ class DailyLeaderboardCommands(
                     username=(rating.username if rating else registered[key]),
                     games=games,
                     wins=wins,
-                    losses=games - wins,
+                    losses=losses,
                     rating_bracket=(rating.rating_bracket if rating else None),
                     rating=(rating.rating if rating else None),
                     rating_updated_at=(rating.rating_updated_at if rating else None),
@@ -2179,9 +2206,16 @@ class DailyLeaderboardCommands(
             config["minimum_games"]
         )
         if metric == "rating":
+            profiles, _, _, _ = await leaderboard_cog.get_leaderboard_profiles(
+                guild_id=guild_id,
+                season_id=int(season["id"]),
+                players=players,
+            )
             entries = await self._rating_entries_from_matches(
                 season_id=int(season["id"]),
                 players=players,
+                profiles=profiles,
+                tracked_player_count=int(season["tracked_player_count"]),
                 minimum_games=minimum_games,
             )
         elif metric in {"crit_accuracy", "crit_errors"}:
