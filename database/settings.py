@@ -99,8 +99,27 @@ async def _ensure_daily_leaderboard_channels_schema(
 
     table_sql = str(row["sql"] or "")
 
+    column_cursor = await database.execute(
+        "PRAGMA table_info(daily_leaderboard_channels)"
+    )
+    columns = {
+        str(column["name"])
+        for column in await column_cursor.fetchall()
+    }
+
     # Presence of these values means the expanded schema is already active.
-    if "games_played" in table_sql and "oberon" in table_sql:
+    if (
+        "games_played" in table_sql
+        and "oberon" in table_sql
+        and "crit_accuracy" in table_sql
+        and "crit_errors" in table_sql
+    ):
+        if "live_message_id" not in columns:
+            await database.execute(
+                "ALTER TABLE daily_leaderboard_channels "
+                "ADD COLUMN live_message_id TEXT"
+            )
+            await database.commit()
         return
 
     await database.execute(
@@ -119,6 +138,8 @@ async def _ensure_daily_leaderboard_channels_schema(
                         'total_time',
                         'games_played',
                         'rating',
+                        'crit_accuracy',
+                        'crit_errors',
                         'overall',
                         'resistance',
                         'spy',
@@ -136,9 +157,10 @@ async def _ensure_daily_leaderboard_channels_schema(
             post_time TEXT NOT NULL,
             enabled INTEGER NOT NULL DEFAULT 1
                 CHECK (enabled IN (0, 1)),
-            minimum_games INTEGER NOT NULL DEFAULT 5,
+            minimum_games INTEGER NOT NULL DEFAULT 20,
             top_count INTEGER NOT NULL DEFAULT 500,
             last_post_local_date TEXT,
+            live_message_id TEXT,
             updated_at TEXT NOT NULL
         )
         """
@@ -156,6 +178,7 @@ async def _ensure_daily_leaderboard_channels_schema(
             minimum_games,
             top_count,
             last_post_local_date,
+            live_message_id,
             updated_at
         )
         SELECT
@@ -168,6 +191,7 @@ async def _ensure_daily_leaderboard_channels_schema(
             minimum_games,
             top_count,
             last_post_local_date,
+            NULL,
             updated_at
         FROM daily_leaderboard_channels_old
         """
@@ -284,6 +308,7 @@ async def get_daily_leaderboard_configs(
                 minimum_games,
                 top_count,
                 last_post_local_date,
+                live_message_id,
                 updated_at
             FROM daily_leaderboard_channels
             WHERE guild_id = ?
@@ -302,7 +327,7 @@ async def set_daily_leaderboard_config(
     channel_id: int,
     post_time: str,
     *,
-    minimum_games: int = 5,
+    minimum_games: int = 20,
     top_count: int = 500,
 ) -> int:
     database = await connect()
@@ -422,10 +447,11 @@ async def get_enabled_daily_leaderboards():
                 daily_leaderboard_channels.minimum_games,
                 daily_leaderboard_channels.top_count,
                 daily_leaderboard_channels.last_post_local_date,
+                daily_leaderboard_channels.live_message_id,
                 daily_leaderboard_channels.updated_at,
-                guild_settings.timezone
+                COALESCE(guild_settings.timezone, 'UTC') AS timezone
             FROM daily_leaderboard_channels
-            INNER JOIN guild_settings
+            LEFT JOIN guild_settings
                 ON guild_settings.guild_id =
                     daily_leaderboard_channels.guild_id
             WHERE daily_leaderboard_channels.enabled = 1
@@ -452,6 +478,26 @@ async def mark_daily_leaderboard_posted(
             WHERE id = ?
             """,
             (local_date, utc_now(), config_id),
+        )
+        await database.commit()
+    finally:
+        await database.close()
+
+
+async def set_live_leaderboard_message(
+    config_id: int,
+    message_id: int,
+) -> None:
+    database = await connect()
+    try:
+        await database.execute(
+            """
+            UPDATE daily_leaderboard_channels
+            SET live_message_id = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (str(message_id), utc_now(), int(config_id)),
         )
         await database.commit()
     finally:

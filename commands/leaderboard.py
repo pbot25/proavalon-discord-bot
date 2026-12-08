@@ -2,7 +2,6 @@ import asyncio
 import math
 import time
 from dataclasses import dataclass
-from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import discord
@@ -17,6 +16,7 @@ from database.leaderboard_profiles import (
 )
 from database.voting_metrics import get_season_voting_metrics
 from database.assassination_stats import get_season_merlin_shot_stats
+from database.social_stats import get_season_matches
 from database.seasons import (
     get_active_season,
     season_display_name,
@@ -26,7 +26,7 @@ from database.settings import (
     get_daily_leaderboard_configs,
     get_enabled_daily_leaderboards,
     get_guild_timezone,
-    mark_daily_leaderboard_posted,
+    set_live_leaderboard_message,
     set_daily_leaderboard_config,
     set_guild_timezone,
 )
@@ -42,6 +42,7 @@ from utils.permissions import bot_admin_only
 
 PAGE_SIZE = 15
 DEFAULT_MINIMUM_GAMES = 5
+DEFAULT_LIVE_MINIMUM_GAMES = 20
 
 # Leaderboard commands never wait on ProAvalon. Website profiles are refreshed
 # separately and persisted; command execution is a database read plus sorting.
@@ -820,8 +821,6 @@ def build_daily_embed(
     entries: list[LeaderboardEntry],
     metric: str,
     minimum_games: int,
-    timezone_name: str,
-    post_time: str,
 ) -> discord.Embed:
     display_name = DISPLAY_NAMES[metric]
 
@@ -832,7 +831,7 @@ def build_daily_embed(
 
     embed = discord.Embed(
         title=(
-            f"{season_name} — Daily {display_name}"
+            f"{season_name} — Live {display_name}"
         ),
         description=description,
         color=discord.Color.blurple(),
@@ -843,7 +842,7 @@ def build_daily_embed(
             f"Showing {displayed} of "
             f"{len(entries)} qualifying players • "
             f"Minimum games: {minimum_games} • "
-            f"Daily at {post_time} {timezone_name}"
+            "Updates after every match"
         )
     )
 
@@ -1865,20 +1864,20 @@ class ServerConfigCommands(
 class DailyLeaderboardCommands(
     commands.GroupCog,
     group_name="daily-leaderboard",
-    group_description="Configure the automatic daily leaderboard.",
+    group_description="Configure a live auto-updating leaderboard.",
 ):
     def __init__(
         self,
         bot: commands.Bot,
     ) -> None:
         self.bot = bot
-        self._failed_daily_attempts: set[
-            tuple[int, str]
-        ] = set()
-        self.daily_post_loop.start()
+        self._live_refresh_tasks: dict[int, asyncio.Task] = {}
+        self.live_reconcile_loop.start()
 
     def cog_unload(self) -> None:
-        self.daily_post_loop.cancel()
+        self.live_reconcile_loop.cancel()
+        for task in self._live_refresh_tasks.values():
+            task.cancel()
 
     def _leaderboard_cog(
         self,
@@ -1894,15 +1893,14 @@ class DailyLeaderboardCommands(
 
     @app_commands.command(
         name="set",
-        description="Adds or updates a daily leaderboard for a channel.",
+        description="Adds or updates a live leaderboard for a channel.",
     )
     @app_commands.describe(
-        leaderboard_type="Leaderboard to post each day.",
-        channel="Channel where the leaderboard will be posted.",
-        time="Local 24-hour time in HH:MM format, e.g. 20:00.",
+        leaderboard_type="Leaderboard statistic to keep updated.",
+        channel="Channel containing the persistent leaderboard message.",
         minimum_games=(
             "Minimum games in that statistic required to qualify. "
-            f"Defaults to {DEFAULT_MINIMUM_GAMES}."
+            f"Defaults to {DEFAULT_LIVE_MINIMUM_GAMES}."
         ),
     )
     @app_commands.choices(
@@ -1914,9 +1912,8 @@ class DailyLeaderboardCommands(
         interaction: discord.Interaction,
         leaderboard_type: app_commands.Choice[str],
         channel: discord.TextChannel,
-        time: str,
         minimum_games: app_commands.Range[int, 0, 999]
-        = DEFAULT_MINIMUM_GAMES,
+        = DEFAULT_LIVE_MINIMUM_GAMES,
     ) -> None:
         if interaction.guild_id is None:
             await interaction.response.send_message(
@@ -1925,42 +1922,13 @@ class DailyLeaderboardCommands(
             )
             return
 
-        timezone_name = await get_guild_timezone(
-            interaction.guild_id
-        )
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
-        if timezone_name is None:
-            await interaction.response.send_message(
-                (
-                    "Set this server's timezone first with "
-                    "`/server timezone`."
-                ),
-                ephemeral=True,
-            )
-            return
-
-        clean_time = time.strip()
-
-        try:
-            datetime.strptime(
-                clean_time,
-                "%H:%M",
-            )
-        except ValueError:
-            await interaction.response.send_message(
-                (
-                    "Time must use 24-hour `HH:MM` format, "
-                    "for example `20:00`."
-                ),
-                ephemeral=True,
-            )
-            return
-
-        await set_daily_leaderboard_config(
+        config_id = await set_daily_leaderboard_config(
             guild_id=interaction.guild_id,
             leaderboard_type=leaderboard_type.value,
             channel_id=channel.id,
-            post_time=clean_time,
+            post_time="live",
             minimum_games=minimum_games,
             # Retained for backward-compatible database storage.
             # Daily rendering now automatically uses the maximum number
@@ -1968,23 +1936,30 @@ class DailyLeaderboardCommands(
             top_count=500,
         )
 
-        await interaction.response.send_message(
+        configs = await get_daily_leaderboard_configs(interaction.guild_id)
+        config = next(
+            (item for item in configs if int(item["id"]) == config_id),
+            None,
+        )
+        if config is not None:
+            await self._refresh_live_for_config(config)
+
+        await interaction.followup.send(
             (
-                f"Daily **{DISPLAY_NAMES[leaderboard_type.value]}** "
+                f"Live **{DISPLAY_NAMES[leaderboard_type.value]}** "
                 f"leaderboard enabled in {channel.mention}.\n"
-                f"It will post each day at `{clean_time}` "
-                f"in `{timezone_name}`.\n"
+                "Its persistent message will update after every match.\n"
                 f"Minimum games: **{minimum_games}**.\n"
-                "The automatic post will show the maximum number of "
+                "The live message will show the maximum number of "
                 "players that fit in one Discord embed.\n"
-                "Other configured daily leaderboard channels remain enabled."
+                "Other configured live leaderboard channels remain enabled."
             ),
             ephemeral=True,
         )
 
     @app_commands.command(
         name="info",
-        description="Shows all daily leaderboard settings in this server.",
+        description="Shows all live leaderboard settings in this server.",
     )
     async def info(
         self,
@@ -2000,10 +1975,6 @@ class DailyLeaderboardCommands(
         configs = await get_daily_leaderboard_configs(
             interaction.guild_id
         )
-        timezone_name = await get_guild_timezone(
-            interaction.guild_id
-        )
-
         enabled_configs = [
             config
             for config in configs
@@ -2012,15 +1983,14 @@ class DailyLeaderboardCommands(
 
         if not enabled_configs:
             await interaction.response.send_message(
-                "No daily leaderboards are currently enabled in this server.",
+                "No live leaderboards are currently enabled in this server.",
                 ephemeral=True,
             )
             return
 
         embed = discord.Embed(
-            title="Daily Leaderboards",
+            title="Live Leaderboards",
             description=(
-                f"Timezone: `{timezone_name or 'Not configured'}`\n"
                 f"**{len(enabled_configs)} enabled configuration(s)**"
             ),
             color=discord.Color.blurple(),
@@ -2033,7 +2003,7 @@ class DailyLeaderboardCommands(
                 ],
                 value=(
                     f"**Channel:** <#{config['channel_id']}>\n"
-                    f"**Time:** `{config['post_time']}`\n"
+                    "**Updates:** After every archived match\n"
                     f"**Minimum games:** {config['minimum_games']}\n"
                     "**Players shown:** Maximum that fits in one embed"
                 ),
@@ -2047,12 +2017,12 @@ class DailyLeaderboardCommands(
 
     @app_commands.command(
         name="disable",
-        description="Disables one channel's daily leaderboard or all of them.",
+        description="Disables one channel's live leaderboard or all of them.",
     )
     @app_commands.describe(
         channel=(
-            "Daily leaderboard channel to disable. "
-            "Leave blank to disable all daily leaderboards."
+            "Live leaderboard channel to disable. "
+            "Leave blank to disable all live leaderboards."
         ),
     )
     @bot_admin_only()
@@ -2076,9 +2046,9 @@ class DailyLeaderboardCommands(
         if disabled_count == 0:
             await interaction.response.send_message(
                 (
-                    "That channel does not have an enabled daily leaderboard."
+                    "That channel does not have an enabled live leaderboard."
                     if channel is not None
-                    else "All daily leaderboards are already disabled."
+                    else "All live leaderboards are already disabled."
                 ),
                 ephemeral=True,
             )
@@ -2086,11 +2056,11 @@ class DailyLeaderboardCommands(
 
         if channel is not None:
             message = (
-                f"The daily leaderboard in {channel.mention} has been disabled."
+                f"The live leaderboard in {channel.mention} has been disabled."
             )
         else:
             message = (
-                f"Disabled **{disabled_count}** daily leaderboard"
+                f"Disabled **{disabled_count}** live leaderboard"
                 f"{'s' if disabled_count != 1 else ''} in this server."
             )
 
@@ -2099,79 +2069,96 @@ class DailyLeaderboardCommands(
             ephemeral=True,
         )
 
-    @tasks.loop(minutes=1)
-    async def daily_post_loop(self) -> None:
-        configs = await get_enabled_daily_leaderboards()
+    def schedule_live_refresh(self, guild_id: int) -> None:
+        """Debounce match completions into one leaderboard message edit."""
+        existing = self._live_refresh_tasks.get(int(guild_id))
+        if existing is not None and not existing.done():
+            return
 
-        for config in configs:
+        async def delayed_refresh() -> None:
             try:
-                guild_id = int(config["guild_id"])
-                timezone_name = str(config["timezone"])
-                local_zone = ZoneInfo(timezone_name)
-                now_local = datetime.now(local_zone)
-                local_date = now_local.date().isoformat()
-
-                post_hour, post_minute = (
-                    int(part)
-                    for part in str(
-                        config["post_time"]
-                    ).split(":", maxsplit=1)
-                )
-
-                scheduled_minutes = (
-                    post_hour * 60
-                    + post_minute
-                )
-                now_minutes = (
-                    now_local.hour * 60
-                    + now_local.minute
-                )
-
-                # If the bot was offline at the exact scheduled minute,
-                # post once it comes back later that same local day.
-                if now_minutes < scheduled_minutes:
-                    continue
-
-                if (
-                    config["last_post_local_date"]
-                    == local_date
-                ):
-                    continue
-
-                failure_key = (
-                    int(config["id"]),
-                    local_date,
-                )
-
-                if failure_key in self._failed_daily_attempts:
-                    continue
-
-                await self._post_daily_for_config(
-                    config=config,
-                    guild_id=guild_id,
-                    timezone_name=timezone_name,
-                    local_date=local_date,
-                )
-
+                # Let the match transaction and live rating update settle.
+                await asyncio.sleep(2)
+                await self.refresh_live_for_guild(int(guild_id))
             except Exception as error:
                 print(
-                    "Daily leaderboard scheduler error:",
-                    repr(error),
+                    f"Live leaderboard refresh failed for guild {guild_id}: "
+                    f"{error!r}"
                 )
+            finally:
+                self._live_refresh_tasks.pop(int(guild_id), None)
 
-    async def _post_daily_for_config(
+        self._live_refresh_tasks[int(guild_id)] = asyncio.create_task(
+            delayed_refresh(),
+            name=f"live-leaderboard-{guild_id}",
+        )
+
+    async def refresh_live_for_guild(self, guild_id: int) -> None:
+        configs = await get_enabled_daily_leaderboards()
+        for config in configs:
+            if int(config["guild_id"]) != int(guild_id):
+                continue
+            await self._refresh_live_for_config(config)
+
+    async def _rating_entries_from_matches(
         self,
         *,
-        config,
-        guild_id: int,
-        timezone_name: str,
-        local_date: str,
-    ) -> None:
+        season_id: int,
+        players,
+        minimum_games: int,
+    ) -> list[LeaderboardEntry]:
+        registered = {
+            str(row["proavalon_username"]).casefold():
+                str(row["proavalon_username"])
+            for row in players
+        }
+        records: dict[str, list[int]] = {
+            key: [0, 0]
+            for key in registered
+        }
+        for match in await get_season_matches(season_id):
+            winner = str(match.winner or "").casefold()
+            winner_alignment = (
+                "Resistance" if "res" in winner
+                else "Spy" if "spy" in winner
+                else None
+            )
+            for participant in match.participants:
+                key = participant.username.casefold()
+                if key not in records:
+                    continue
+                records[key][0] += 1
+                if (
+                    winner_alignment is not None
+                    and participant.alignment == winner_alignment
+                ):
+                    records[key][1] += 1
+
+        entries: list[LeaderboardEntry] = []
+        for key, (games, wins) in records.items():
+            if games < minimum_games:
+                continue
+            rating = get_cached_rating(registered[key])
+            entries.append(
+                LeaderboardEntry(
+                    username=(rating.username if rating else registered[key]),
+                    games=games,
+                    wins=wins,
+                    losses=games - wins,
+                    rating_bracket=(rating.rating_bracket if rating else None),
+                    rating=(rating.rating if rating else None),
+                    rating_updated_at=(rating.rating_updated_at if rating else None),
+                )
+            )
+        return sort_entries(entries, "rating")
+
+    async def _refresh_live_for_config(self, config) -> None:
         leaderboard_cog = self._leaderboard_cog()
 
         if leaderboard_cog is None:
             return
 
+        guild_id = int(config["guild_id"])
         season = await get_active_season(
             guild_id
         )
@@ -2191,7 +2178,13 @@ class DailyLeaderboardCommands(
         minimum_games = int(
             config["minimum_games"]
         )
-        if metric in {"crit_accuracy", "crit_errors"}:
+        if metric == "rating":
+            entries = await self._rating_entries_from_matches(
+                season_id=int(season["id"]),
+                players=players,
+                minimum_games=minimum_games,
+            )
+        elif metric in {"crit_accuracy", "crit_errors"}:
             voting = await get_season_voting_metrics(int(season["id"]))
             registered = {
                 str(row["proavalon_username"]).casefold()
@@ -2218,8 +2211,6 @@ class DailyLeaderboardCommands(
                 guild_id=guild_id,
                 season_id=int(season["id"]),
                 players=players,
-                force_refresh=True,
-                allow_recent_force_reuse=True,
             )
             entries = leaderboard_cog.build_entries(
                 profiles=profiles,
@@ -2233,8 +2224,6 @@ class DailyLeaderboardCommands(
             entries=entries,
             metric=metric,
             minimum_games=minimum_games,
-            timezone_name=timezone_name,
-            post_time=str(config["post_time"]),
         )
 
         channel_id = int(config["channel_id"])
@@ -2249,15 +2238,9 @@ class DailyLeaderboardCommands(
                     channel_id
                 )
             except discord.DiscordException as error:
-                self._failed_daily_attempts.add(
-                    (
-                        int(config["id"]),
-                        local_date,
-                    )
-                )
                 print(
                     (
-                        "Could not fetch daily leaderboard "
+                        "Could not fetch live leaderboard "
                         f"channel {channel_id}: {error}"
                     )
                 )
@@ -2270,38 +2253,46 @@ class DailyLeaderboardCommands(
                 discord.Thread,
             ),
         ):
-            self._failed_daily_attempts.add(
-                (
-                    guild_id,
-                    local_date,
-                )
-            )
             return
 
         try:
-            await channel.send(embed=embed)
-        except discord.DiscordException as error:
-            self._failed_daily_attempts.add(
-                (
-                    guild_id,
-                    local_date,
+            message = None
+            message_id = config["live_message_id"]
+            if message_id:
+                try:
+                    message = await channel.fetch_message(int(message_id))
+                except discord.NotFound:
+                    message = None
+            if message is None:
+                message = await channel.send(embed=embed)
+                await set_live_leaderboard_message(
+                    int(config["id"]), message.id
                 )
-            )
+            else:
+                await message.edit(embed=embed)
+        except discord.DiscordException as error:
             print(
                 (
-                    "Could not send daily leaderboard "
+                    "Could not update live leaderboard "
                     f"for guild {guild_id}: {error}"
                 )
             )
             return
 
-        await mark_daily_leaderboard_posted(
-            int(config["id"]),
-            local_date,
-        )
+    @tasks.loop(minutes=10)
+    async def live_reconcile_loop(self) -> None:
+        """Recovery refresh if a match event or Discord edit was missed."""
+        for config in await get_enabled_daily_leaderboards():
+            try:
+                await self._refresh_live_for_config(config)
+            except Exception as error:
+                print(
+                    "Live leaderboard reconciliation error:",
+                    repr(error),
+                )
 
-    @daily_post_loop.before_loop
-    async def before_daily_post_loop(
+    @live_reconcile_loop.before_loop
+    async def before_live_reconcile_loop(
         self,
     ) -> None:
         await self.bot.wait_until_ready()

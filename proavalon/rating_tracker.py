@@ -626,6 +626,14 @@ class ProAvalonRatingTracker:
                 f"Reconciled {len(match['updates'])} offline postgame "
                 f"rating(s) for room {match['room_id']}."
             )
+            live_leaderboard = self.bot.get_cog(
+                "DailyLeaderboardCommands"
+            ) if self.bot is not None else None
+            schedule_live_refresh = getattr(
+                live_leaderboard, "schedule_live_refresh", None
+            )
+            if schedule_live_refresh is not None:
+                schedule_live_refresh(int(match["guild_id"]))
 
     def get_recorder_lobby_snapshot(self) -> list[dict]:
         """Return the public lobby state needed by an external recorder."""
@@ -1029,6 +1037,14 @@ class ProAvalonRatingTracker:
                         shot_duration_seconds=shot_duration_seconds,
                         match_id=match_id,
                     )
+                    live_leaderboard = self.bot.get_cog(
+                        "DailyLeaderboardCommands"
+                    ) if self.bot is not None else None
+                    schedule_live_refresh = getattr(
+                        live_leaderboard, "schedule_live_refresh", None
+                    )
+                    if schedule_live_refresh is not None:
+                        schedule_live_refresh(int(season["guild_id"]))
                     # Refresh roles only after the match is safely posted. The
                     # 15-minute task remains a backup if this attempt is paused
                     # by the role-sync circuit breaker.

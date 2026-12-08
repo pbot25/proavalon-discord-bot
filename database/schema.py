@@ -135,7 +135,7 @@ CREATE TABLE IF NOT EXISTS guild_settings (
 CREATE TABLE IF NOT EXISTS daily_leaderboard_configs (
     guild_id TEXT PRIMARY KEY,
     leaderboard_type TEXT NOT NULL
-        CHECK (leaderboard_type IN ('total_time', 'games_played', 'rating', 'overall', 'resistance', 'spy', 'vt', 'lover', 'percival', 'merlin', 'assassin', 'morgana', 'mordred', 'oberon')),
+        CHECK (leaderboard_type IN ('total_time', 'games_played', 'rating', 'crit_accuracy', 'crit_errors', 'overall', 'resistance', 'spy', 'vt', 'lover', 'percival', 'merlin', 'assassin', 'morgana', 'mordred', 'oberon')),
     channel_id TEXT NOT NULL,
     post_time TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1
@@ -290,9 +290,10 @@ CREATE TABLE IF NOT EXISTS daily_leaderboard_channels (
     post_time TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1
         CHECK (enabled IN (0, 1)),
-    minimum_games INTEGER NOT NULL DEFAULT 5,
+    minimum_games INTEGER NOT NULL DEFAULT 20,
     top_count INTEGER NOT NULL DEFAULT 500,
     last_post_local_date TEXT,
+    live_message_id TEXT,
     updated_at TEXT NOT NULL
 );
 
